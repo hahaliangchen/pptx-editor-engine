@@ -1404,3 +1404,8 @@ label {
   background: #f5f5f7;
   border-radius: 10px;
 }
+
+:root[data-theme='dark'] { color-scheme: dark; --stage-bg:#24272d; --panel-bg:#22252a; --hairline:#454952; }
+:root[data-theme='dark'] :is(body,.app-header,.sidebar,.app-footer,.welcome-view) { background:#202226; color:#e7e9ed; }
+:root[data-theme='dark'] :is(#doc-title,#doc-subtitle,.sidebar-title,.sidebar-count,.page-indicator,.zoom-button) { color:#dce1e8; }
+:root[data-mode='preview'] .main-layout { grid-template-columns: minmax(72px, 22%) minmax(0, 1fr); }

@@ -1,3 +1,4 @@
+import { connectStudio, fetchStudioFile, preview } from './quickagent-preview';
 import { runPageTool } from "./page/page-tools";
 import PptViewer from "./index";
 import { InspectorPanel } from "./editor/inspector-panel";
@@ -394,6 +395,7 @@ const initializeDemo = () => {
   // Initialize Viewer
   const viewer = new PptViewer({
     container,
+    readOnly: preview,
     debugTextBoxes: debugTextBoxes.checked,
     onEditStateChange: (state) => {
       btnUndo.disabled = !state.canUndo;
@@ -515,10 +517,12 @@ const initializeDemo = () => {
   const isPptxFile = (file: File): boolean =>
     file.name.toLowerCase().endsWith(".pptx");
 
-  const loadPptxFile = async (file: File): Promise<void> => {
+  const loadPptxFile = async (file: File, signal?: AbortSignal): Promise<void> => {
+    if (preview && !signal) return;
     console.log(`[Upload] load:start name=${file.name} type=${file.type || "unknown"} bytes=${file.size}`);
     if (!isPptxFile(file)) {
       console.error(`[Upload] rejected extension name=${file.name}`);
+      if (signal) throw new Error("请选择 .pptx 演示文稿文件。");
       alert("请选择 .pptx 演示文稿文件。");
       return;
     }
@@ -537,6 +541,7 @@ const initializeDemo = () => {
     try {
       console.log("[Upload] arrayBuffer:start");
       const buffer = await file.arrayBuffer();
+      signal?.throwIfAborted();
       console.log(`[Upload] arrayBuffer:done bytes=${buffer.byteLength}`);
       console.log("[Upload] viewer.loadPptx:start");
       const presentation = await viewer.loadPptx(buffer);
@@ -550,6 +555,7 @@ const initializeDemo = () => {
       const message = err instanceof Error ? err.message : String(err);
       console.error("Failed to load PPTX file:", err);
       pageIndicator.textContent = "打开失败";
+      if (signal) throw err;
       alert(`打开 PPTX 失败：${message}`);
     } finally {
       console.log("[Upload] load:finished");
@@ -566,6 +572,7 @@ const initializeDemo = () => {
   btnDelete.onclick = () => viewer.deleteSelection();
 
   const exportPptx = async () => {
+    if (preview) return;
     if (!viewer.canExport()) return;
     btnExport.disabled = true;
     try {
@@ -626,6 +633,27 @@ const initializeDemo = () => {
       if (file) void loadPptxFile(file);
     });
   }
+  if (preview) {
+    document.documentElement.dataset.mode = 'preview';
+    for (const node of document.querySelectorAll<HTMLElement>('.edit-toolbar,.header-actions,#insert-bar,#inspector,#btn-add-slide,#btn-welcome-demo,#btn-welcome-upload')) {
+      node.style.display = 'none';
+    }
+  }
+  let opening: Promise<unknown> = Promise.resolve();
+  connectStudio({ kind:'ppt', theme(value) { document.documentElement.dataset.theme=value; }, error(error) {
+    pageIndicator.textContent = error instanceof Error ? error.message : String(error);
+  }, async load(url,name,signal,reload) {
+    const file = await fetchStudioFile(url,name,signal);
+    const op = opening.catch(() => {}).then(async () => {
+      signal.throwIfAborted();
+      const index=viewer.getCurrentSlideIndex();
+      await loadPptxFile(file,signal);
+      if (reload && !signal.aborted) await viewer.selectSlide(Math.min(index,viewer.getSlidesCount()-1));
+      return {pages:viewer.getSlidesCount()};
+    });
+    opening=op;
+    return op;
+  } });
 };
 
 if (document.readyState === "loading") {
