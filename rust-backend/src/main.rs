@@ -37,10 +37,20 @@ async fn main() {
         .layer(cors)
         .with_state(shared_state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
+    let bind = std::env::var("BIND")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("PORT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|port| format!("127.0.0.1:{}", port.trim()))
+        })
+        .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+    let listener = tokio::net::TcpListener::bind(&bind)
         .await
-        .unwrap();
-    println!("Rust Font Backend running on http://127.0.0.1:8080");
+        .unwrap_or_else(|err| panic!("failed to bind {bind}: {err}"));
+    println!("Rust Font Backend running on http://{}", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();
 }
 
