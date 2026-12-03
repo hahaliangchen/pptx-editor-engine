@@ -130,6 +130,10 @@ export class DocumentSession {
     this.editor.dispose();
   }
 
+  public setReadOnly(readOnly: boolean): void {
+    this.editor.setReadOnly(readOnly);
+  }
+
   // ------------------------------------------------------------------ open
 
   public get presentation(): PptVirtualDocument | null {

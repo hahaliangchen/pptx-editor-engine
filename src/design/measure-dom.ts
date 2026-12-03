@@ -1,6 +1,7 @@
+import { flattenGenerationDom } from "./flatten-generation-dom";
 import type { MeasuredPage } from "./model";
 /** Browser DOM measurement shared by the product iframe and the Node CLI. No Node dependencies. */
-export async function measureDesignDOM({ nonce, collectIssues = false }: { nonce: string; collectIssues?: boolean }, document: Document = globalThis.document): Promise<MeasuredPage> {
+export async function measureDesignDOM({ nonce, collectIssues = false, flatten = true }: { nonce: string; collectIssues?: boolean; flatten?: boolean }, document: Document = globalThis.document): Promise<MeasuredPage> {
   const computedStyle = document.defaultView!.getComputedStyle.bind(document.defaultView!);
   const issues: NonNullable<MeasuredPage["issues"]> = [];
   const issue = (message: string, nodeId?: string) => { if (!collectIssues) throw new Error(message); issues.push({ nodeId, message }); };
@@ -9,6 +10,7 @@ export async function measureDesignDOM({ nonce, collectIssues = false }: { nonce
       if (document.querySelector("script,iframe,object,embed,link,base,meta[http-equiv]")) throw new Error("Only static HTML/CSS and embedded assets are accepted");
       const body = document.body, br = body.getBoundingClientRect();
       if (Math.abs(br.width - 1280) > 0.1 || Math.abs(br.height - 720) > 0.1 || Math.abs(br.x) > 0.1 || Math.abs(br.y) > 0.1) throw new Error("HTML body must be exactly 1280x720 at (0,0)");
+      if (flatten) await flattenGenerationDom(document);
       if (body.scrollWidth > 1281 || body.scrollHeight > 721) issue("HTML page overflows its 1280x720 canvas");
       const revision = Number(body.dataset.designRevision) || 0, pageId = body.dataset.pageId;
       if (!pageId) throw new Error("Missing data-page-id");
@@ -319,7 +321,7 @@ export async function measureDesignDOM({ nonce, collectIssues = false }: { nonce
             issue(`Text is clipped or outside its box: ${id}. ${JSON.stringify({nodeId:id,nodeBounds:appearance.rect,textBounds:{x:left,y:top,w:right-left,h:bottom-top},requiredTextHeight:bottom-top,overflow:{left:Math.max(0,bounds.left-left),top:Math.max(0,bounds.top-top),right:Math.max(0,right-bounds.right),bottom:Math.max(0,bottom-bounds.bottom)},firstOverflow,lineHeights:appearance.text.paragraphs.map(p=>p.lineHeight),recovery:"Layout warning only; applying HTML is allowed. Overflow is relative to this text box's own edges; moving the entire box does not change it. Inspect the actual rendering, then adjust padding, width, height, line height or wording if visibly clipped. Preserve fixed assets and data-* metadata."})}`,id);
           }
         }
-        nodes.push({ id, kind, ...(parent ? { parentId: parent.dataset.id } : {}), appearance }, ...edges);
+        nodes.push({ id, kind, ...(parent ? { parentId: parent.dataset.id } : {}), ...(el.dataset.prototypeShapeId ? { metadata: { prototypeShapeId: el.dataset.prototypeShapeId } } : {}), appearance }, ...edges);
       }
       return { pageId, revision, background: transparent(computedStyle(body).backgroundColor) ? "#ffffff" : color(computedStyle(body).backgroundColor), sourceHash: body.dataset.sourceHash, nodes, textPaint, ...(collectIssues ? { issues } : {}) };
 }

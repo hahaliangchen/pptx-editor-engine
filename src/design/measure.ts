@@ -1,4 +1,5 @@
 import { prepareTemplateSemantics, finishTemplateSemantics, type TemplateSemanticAuthorization } from "./template-semantics";
+import { flattenGenerationDom } from "./flatten-generation-dom";
 import { measureDesignDOM } from "./measure-dom";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -14,7 +15,8 @@ export async function measureHtml(html: string, screenshot?: string, collectIssu
     await context.route("**/*", (route: any) => /^(data:|about:)/.test(route.request().url()) ? route.continue() : route.abort());
     const page = await context.newPage();
     await page.setContent(html, { waitUntil: "load", timeout: 15000 });
-    const result = await page.evaluate(measureDesignDOM, { nonce: randomUUID(), collectIssues });
+    await page.evaluate(flattenGenerationDom);
+    const result = await page.evaluate(measureDesignDOM, { nonce: randomUUID(), collectIssues, flatten: false });
     if (screenshot) await page.screenshot({ path: screenshot });
     return result;
   } finally { await browser.close(); }

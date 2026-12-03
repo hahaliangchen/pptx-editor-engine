@@ -79,3 +79,24 @@ it('accepts inline SVG on the persisted apply_html path used by the product page
   expect(saved).toBe(1);
   bridge.dispose();
 },30000);
+
+it('normalizes inline SVG CSS classes, nested SVG viewports, and baseline-shift through the page bridge', async () => {
+  const { DesignBridge } = await import('../src/page/design-bridge');
+  const native = JSON.parse(readFileSync('tests/fixtures/native-svg-clock.json', 'utf8'));
+  let current = readFileSync('tools/templates/blank.pptx');
+  let capturedSvg = '';
+  const viewer = {snapshotPptx:async()=>new Blob([current]), loadPptx:async(buffer:ArrayBuffer)=>{current=Buffer.from(buffer);},getCurrentSlideIndex:()=>0,getSlidesCount:()=>1,selectSlide:async()=>{}};
+  const bridge = new DesignBridge(viewer, convertDesign, undefined, {convertInlineSvg:async(svg)=>{capturedSvg = svg; return native;}});
+  const data = JSON.parse((await bridge.run('get_design',{page:1})).content[0].text!);
+  const html = data.html.replace(
+    '</body>',
+    '<svg viewBox="0 0 100 100" width="120" height="120" style="position:absolute;left:80px;top:90px"><style>.accent{fill:#147d92}.super{baseline-shift:super}</style><svg x="10" y="20" width="50" height="50" viewBox="0 0 10 10"><circle class="accent" cx="5" cy="5" r="4"/></svg><text x="10" y="90" font-size="18">C<tspan baseline-shift="sub">4</tspan><tspan class="super">2</tspan></text></svg></body>'
+  );
+  const result = await bridge.run('apply_html',{html});
+  expect(result.ok, JSON.stringify(result)).toBe(true);
+  expect(capturedSvg).not.toContain('<style');
+  expect(capturedSvg).toContain('fill="#147d92"');
+  expect(capturedSvg).toContain('baseline-shift="super"');
+  expect(capturedSvg).toContain('translate(10');
+  bridge.dispose();
+},30000);

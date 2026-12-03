@@ -73,7 +73,8 @@ export function templateSemanticProposal(design: DesignDocument, baselineHtml: s
     for (const attr of ["data-locked","data-bind","data-required","data-max-chars","data-role","data-name"]) if (old.getAttribute(attr) !== el.getAttribute(attr)) readonlyChanges.push({nodeId:el.dataset.id!,name:page.nodes.find(n=>n.id===el.dataset.id)?.name ?? el.dataset.id!,attribute:attr,original:old.getAttribute(attr),submitted:el.getAttribute(attr)});
     const before = values(old,nodeFields), after = values(el,nodeFields);
     if (!equal(before,after)) {
-      if (!["fixed","content","reference"].includes(after.purpose ?? "")) throw new Error(`Invalid or missing data-purpose: ${el.dataset.id}`);
+      if (!["fixed","content","reference","component"].includes(after.purpose ?? "")) throw new Error(`Invalid or missing data-purpose: ${el.dataset.id}`);
+      if (after.purpose === "component" && el.dataset.kind !== "group") throw new Error(`Only a group node can use purpose=component: ${el.dataset.id}`);
       changes.push({nodeId:el.dataset.id,name:page.nodes.find(n=>n.id===el.dataset.id)?.name ?? el.dataset.id!,before,after});
     }
   }

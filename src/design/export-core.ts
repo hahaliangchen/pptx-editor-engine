@@ -42,7 +42,7 @@ function setFill(parent: Element, fill?: string): void {
   parent.insertBefore(parent.ownerDocument.importNode(paint, true), before ?? null);
 }
 
-function writeText(shape: Element, text: DesignText, emuPerCss: number): void {
+function writeText(shape: Element, text: DesignText, emuPerCss: number, inheritLastStyle = false): void {
   const tx = ensure(shape, "p:txBody");
   let body = direct(tx, "bodyPr");
   if (!body) { body = shape.ownerDocument.createElementNS(A, "a:bodyPr"); tx.insertBefore(body, tx.firstChild); }
@@ -59,7 +59,7 @@ function writeText(shape: Element, text: DesignText, emuPerCss: number): void {
   for (const old of oldParagraphs) old.remove();
   text.paragraphs.forEach((paragraph, pIndex) => {
     const p = fragment("<a:p/>");
-    const old = oldParagraphs[pIndex];
+    const old = oldParagraphs[pIndex] ?? (inheritLastStyle ? oldParagraphs[oldParagraphs.length - 1] : undefined);
     const pPr = direct(old ?? p, "pPr")?.cloneNode(true) as Element | undefined ?? fragment("<a:pPr/>");
     pPr.setAttribute("algn", ({ left: "l", center: "ctr", right: "r" })[paragraph.align]);
     for (const key of ["lnSpc", "spcBef", "spcAft"]) direct(pPr, key)?.remove();
@@ -68,7 +68,8 @@ function writeText(shape: Element, text: DesignText, emuPerCss: number): void {
     p.appendChild(pPr);
     const oldRuns = old ? all(old, "r") : [];
     paragraph.runs.forEach((run, rIndex) => {
-      const properties = direct(oldRuns[rIndex] ?? p, "rPr")?.cloneNode(true) as Element | undefined ?? fragment("<a:rPr/>");
+      const oldRun = oldRuns[rIndex] ?? (inheritLastStyle ? oldRuns[oldRuns.length - 1] : undefined);
+      const properties = direct(oldRun ?? p, "rPr")?.cloneNode(true) as Element | undefined ?? fragment("<a:rPr/>");
       for (const [key, value] of Object.entries({ sz: pt(run.fontSize), b: run.bold ? 1 : 0, i: run.italic ? 1 : 0, spc: pt(run.letterSpacing) })) properties.setAttribute(key, String(value));
       setFill(properties, run.color);
       replaceChild(properties, "latin", fragment(`<a:latin typeface="${x(run.fontFamily)}"/>`));
@@ -83,6 +84,22 @@ function writeText(shape: Element, text: DesignText, emuPerCss: number): void {
     p.appendChild(end);
     tx.insertBefore(tx.ownerDocument.importNode(p, true), direct(tx, "extLst") ?? null);
   });
+}
+
+function xmlParagraphTexts(shape: Element): string[] {
+  const tx = direct(shape, "txBody");
+  if (!tx) return [];
+  return Array.from(tx.children)
+    .filter(c => c.localName === "p")
+    .map(p =>
+      Array.from(p.children)
+        .map(child => (child.localName === "br" ? "\n" : child.localName === "r" ? all(child, "t").map(t => t.textContent ?? "").join("") : ""))
+        .join("")
+    );
+}
+
+function designParagraphTexts(text?: DesignText): string[] {
+  return text ? text.paragraphs.map(p => p.runs.map(r => r.text.replace(/\u2028/g, "\n")).join("")) : [];
 }
 
 /** Materialize the canonical JSON onto its opaque source package; untouched XML parts pass through. */
@@ -179,7 +196,7 @@ export async function exportDesignBytes(design: DesignDocument, identities?: Map
         record.nodes[id] = {purpose: node.purpose ?? defaultPurpose(node), ...(node.note ? {note:node.note} : {}), ...(node.slot ? {slot:node.slot} : {}), name:node.name};
         return;
       }
-      if (node.appearance.text?.frames) {
+      if (node.appearance.text?.frames && !node.metadata?.prototypeShapeId) {
         const a = node.appearance, text = a.text!;
         // Keep the source object's identity (including animation references) on
         // a native group; its background and independently laid-out paragraphs
@@ -199,7 +216,80 @@ export async function exportDesignBytes(design: DesignDocument, identities?: Map
       }
       let owner = sourceId ? owners.get(String(sourceId)) : undefined;
       if (node.hidden) return;
+      const protoId = !owner && node.metadata?.prototypeShapeId ? String(node.metadata.prototypeShapeId) : undefined;
+      const protoElement = protoId ? owners.get(protoId) : undefined;
+      const cloneProtoIds = (cloned: Element) => {
+        const cNvPrs = all(cloned, "cNvPr");
+        let topPhysicalId = "";
+        cNvPrs.forEach((props, idx) => {
+          const freshId = String(++serial);
+          if (idx === 0) {
+            topPhysicalId = freshId;
+            props.setAttribute("name", node.name);
+          }
+          props.setAttribute("id", freshId);
+          record.nodes[freshId] = {
+            purpose: node.purpose ?? defaultPurpose(node),
+            ...(idx === 0 && node.note ? { note: node.note } : {}),
+            ...(idx === 0 && node.slot ? { slot: node.slot } : {}),
+            name: props.getAttribute("name") ?? node.name,
+          };
+        });
+        if (topPhysicalId) identities?.set(`${page.part}#${topPhysicalId}`, node.id);
+      };
+      const patchProtoXfrm = (cloned: Element) => {
+        const t = transform(parent), r = node.appearance.rect;
+        const holder = cloned.localName === "grpSp" ? direct(cloned, "grpSpPr") : cloned.localName === "graphicFrame" ? cloned : ensure(cloned, "p:spPr");
+        const xf = holder ? direct(holder, "xfrm") ?? (cloned.localName === "graphicFrame" ? undefined : (() => {
+          const created = fragment("<a:xfrm/>");
+          holder.insertBefore(holder.ownerDocument.importNode(created, true), holder.firstChild);
+          return direct(holder, "xfrm");
+        })()) : undefined;
+        if (xf) {
+          replaceChild(xf, "off", fragment(`<a:off x="${Math.round((r.x - t.ox) / t.sx)}" y="${Math.round((r.y - t.oy) / t.sy)}"/>`));
+          replaceChild(xf, "ext", fragment(`<a:ext cx="${Math.max(1, Math.round(r.w / t.sx))}" cy="${Math.max(1, Math.round(r.h / t.sy))}"/>`));
+        }
+      };
+      // OOXML-first component cloning: clone the original OOXML node and patch only geometry (xfrm) and changed text,
+      // never overwriting native custom geometry, gradients, effects, borders, or image crops from HTML/CSS.
+      if (!owner && protoElement && (node.kind === "asset" || (node.kind === "image" && protoElement.localName === "pic"))) {
+        const cloned = protoElement.cloneNode(true) as Element;
+        cloneProtoIds(cloned);
+        patchProtoXfrm(cloned);
+        parent.appendChild(cloned);
+        nodeElements.set(node.id, cloned);
+        return;
+      }
+      if (!owner && protoElement && (node.kind === "shape" || node.kind === "text") && (protoElement.localName === "sp" || protoElement.localName === "cxnSp")) {
+        const cloned = protoElement.cloneNode(true) as Element;
+        cloneProtoIds(cloned);
+        patchProtoXfrm(cloned);
+        if (node.appearance.text) {
+          const beforeTexts = xmlParagraphTexts(cloned);
+          const afterTexts = designParagraphTexts(node.appearance.text);
+          if (JSON.stringify(beforeTexts) !== JSON.stringify(afterTexts)) {
+            writeText(cloned, node.appearance.text, unit, true);
+          }
+        } else if (xmlParagraphTexts(cloned).some(t => t.trim())) {
+          direct(cloned, "txBody")?.remove();
+        }
+        parent.appendChild(cloned);
+        nodeElements.set(node.id, cloned);
+        return;
+      }
       let fresh = !owner;
+      if (!owner && protoElement && node.kind === "group" && protoElement.localName === "grpSp") {
+        const clonedGroup = protoElement.cloneNode(false) as Element;
+        const nv = direct(protoElement, "nvGrpSpPr")?.cloneNode(true) as Element | undefined;
+        const pr = direct(protoElement, "grpSpPr")?.cloneNode(true) as Element | undefined;
+        if (nv) {
+          const cNvPr = all(nv, "cNvPr")[0];
+          if (cNvPr) { cNvPr.setAttribute("id", String(++serial)); cNvPr.setAttribute("name", node.name); }
+          clonedGroup.appendChild(nv);
+        }
+        if (pr) clonedGroup.appendChild(pr);
+        owner = clonedGroup;
+      }
       if (owner && node.kind === "asset" && node.origin?.appearance.src !== node.appearance.src) {
         // Replacing a template reference visual replaces its source object, rather than adding a blipFill to a chart/shape.
         owner.remove();

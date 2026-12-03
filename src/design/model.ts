@@ -87,7 +87,7 @@ export interface MeasuredPage {
   background?: string;
   pageId: string;
   revision: number;
-  nodes: Array<Pick<DesignNode, "id" | "kind" | "parentId" | "appearance">>;
+  nodes: Array<Pick<DesignNode, "id" | "kind" | "parentId" | "appearance"> & { metadata?: Record<string, unknown> }>;
   issues?: Array<{ nodeId?: string; message: string }>;
   /** Trusted browser glyph rectangles for transparent text; never HTML-provided or persisted. */
   textPaint?: Record<string, DesignRect[]>;
@@ -134,7 +134,9 @@ export function mergeMeasuredPage(document: DesignDocument, measured: MeasuredPa
     if (seen.has(candidate.id)) throw new Error(`Duplicate HTML data-id: ${candidate.id}`);
     seen.add(candidate.id);
     const before = original.get(candidate.id);
-    if (!before && !candidate.id.startsWith("new:")) throw new Error(`Unknown HTML data-id: ${candidate.id}`);
+    if (!before && !candidate.id.startsWith("new:")) {
+      throw new Error(`Unknown HTML data-id: ${candidate.id}. Preserve existing data-id values from get_design, and omit data-id (or use a "new:" prefix) on newly added elements.`);
+    }
     if (before && before.kind !== candidate.kind) throw new Error(`Cannot change node kind: ${candidate.id}`);
     if (before && before.parentId !== candidate.parentId) throw new Error(`Existing group membership must be preserved: ${candidate.id}`);
     const protection = before ? effectiveLock(page, before) : undefined;

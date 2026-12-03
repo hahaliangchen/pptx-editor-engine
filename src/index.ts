@@ -655,6 +655,7 @@ export default class PptViewer {
 
   public async selectSlide(index: number): Promise<void> {
     if (!this.presentation || index < 0 || index >= this.presentation.slides.length) return;
+    if (index !== this.currentSlideIndex) this.editor.finishActiveInteraction();
     this.currentSlideIndex = index;
     await this.renderCurrentSlide();
   }
@@ -662,6 +663,7 @@ export default class PptViewer {
   public async nextSlide(): Promise<void> {
     if (!this.presentation) return;
     if (this.currentSlideIndex < this.presentation.slides.length - 1) {
+      this.editor.finishActiveInteraction();
       this.currentSlideIndex++;
       await this.renderCurrentSlide();
     }
@@ -670,6 +672,7 @@ export default class PptViewer {
   public async prevSlide(): Promise<void> {
     if (!this.presentation) return;
     if (this.currentSlideIndex > 0) {
+      this.editor.finishActiveInteraction();
       this.currentSlideIndex--;
       await this.renderCurrentSlide();
     }
@@ -770,6 +773,22 @@ export default class PptViewer {
     return this.editor.duplicate();
   }
 
+  public canGroup(): boolean {
+    return this.editor.canGroup();
+  }
+
+  public canUngroup(): boolean {
+    return this.editor.canUngroup();
+  }
+
+  public groupSelection(): Promise<boolean> {
+    return this.editor.groupSelection();
+  }
+
+  public ungroupSelection(): Promise<boolean> {
+    return this.editor.ungroupSelection();
+  }
+
   public setBounds(change: Parameters<SlideEditor["setBounds"]>[0], keepRatio = false): void {
     this.editor.setBounds(change, keepRatio);
   }
@@ -803,6 +822,8 @@ export default class PptViewer {
 
   /** Read current bytes without consuming the editor dirty flag (design/preview conversion). */
   public hasActiveInteraction(): boolean { return this.editor.hasActiveInteraction(); }
+
+  public setReadOnly(readOnly: boolean): void { this.session.setReadOnly(readOnly); }
 
   public snapshotPptx(): Promise<Blob> {
     return this.session.exportPptx(false);

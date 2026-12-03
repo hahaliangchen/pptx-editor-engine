@@ -44,5 +44,10 @@ export function installNodeEnv(): void {
     tag.toLowerCase() === "canvas" ? createCanvas(1, 1) : createElement(tag, options);
   scope.document = document;
   scope.window = globalThis;
+  for (const method of ["addEventListener", "removeEventListener", "dispatchEvent"] as const) {
+    if (typeof scope[method] !== "function" && typeof win[method] === "function") {
+      scope[method] = win[method].bind(win);
+    }
+  }
   scope.__pptHeadlessEnv = true;
 }

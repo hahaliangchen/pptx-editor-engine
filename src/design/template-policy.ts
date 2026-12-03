@@ -1,7 +1,7 @@
 import type { DesignDocument, DesignNode, DesignPage, DesignRect } from "./model";
 import { parseBinding } from "../api/template";
 
-export type TemplatePurpose = "fixed" | "content" | "reference";
+export type TemplatePurpose = "fixed" | "content" | "reference" | "component";
 /** fill: "layout" keeps the page's blocks and their styles (AI changes text, icons, block count and arrangement); "free" or absent lets the AI design the content area. */
 export type TemplatePageFill = "layout" | "free";
 export interface TemplatePageSemantics { role?: string; layoutName?: string; note?: string; fill?: TemplatePageFill }
@@ -9,7 +9,7 @@ export interface TemplateNodeSemantics { purpose: TemplatePurpose; note?: string
 export interface TemplateRecord { version: 1; page?: TemplatePageSemantics; nodes: Record<string, TemplateNodeSemantics> }
 export const TEMPLATE_EXT_URI = "{70D18A51-144B-49B9-A917-03139173DE67}";
 export const TEMPLATE_NS = "urn:pptx-editor:template:1";
-const purposes = ["fixed", "content", "reference"];
+const purposes = ["fixed", "content", "reference", "component"];
 const validText = (value: unknown): value is string | undefined => value === undefined || typeof value === "string" && value.length <= 4096;
 export function validateTemplateRecord(value: unknown): asserts value is TemplateRecord {
   const r = value as TemplateRecord;
@@ -40,22 +40,30 @@ export function writeTemplateRecord(xml: Document, record: TemplateRecord): void
 }
 /** Only explicit annotations relax conservative asset/brand defaults. */
 export function annotatedPurpose(name: string): TemplatePurpose | undefined {
-  const purpose = name.match(/(?:^|[|｜])(?:用途|purpose)=(固定|可变内容|可变|参考素材|参考图|fixed|content|reference)(?:[|｜]|$)/)?.[1];
+  const purpose = name.match(/(?:^|[|｜])(?:用途|purpose)=(固定|可变内容|可变|参考素材|参考图|组件|可复用组件|卡片组件|fixed|content|reference|component)(?:[|｜]|$)/)?.[1];
   const main = name.replace(/^@/, "").split(/[|｜.]/)[0];
-  const v = purpose ?? (["固定", "可变内容", "参考素材", "fixed", "content", "reference"].includes(main) && name.startsWith("@") ? main : undefined);
-  if (v) return ["固定", "fixed"].includes(v) ? "fixed" : ["参考素材", "参考图", "reference"].includes(v) ? "reference" : "content";
+  const v = purpose ?? (["固定", "可变内容", "参考素材", "组件", "可复用组件", "卡片组件", "fixed", "content", "reference", "component"].includes(main) && name.startsWith("@") ? main : undefined);
+  if (v) return ["固定", "fixed"].includes(v) ? "fixed" : ["参考素材", "参考图", "reference"].includes(v) ? "reference" : ["组件", "可复用组件", "卡片组件", "component"].includes(v) ? "component" : "content";
   const binding = parseBinding(name);
   if (binding?.reference) return "reference";
   if (binding && (binding.field || binding.token || binding.area || binding.group)) return "content";
 }
-const brandName = (name:string):boolean => /logo|品牌|标识|商标|页眉|页脚|背景|brand|watermark|background/i.test(name);
 export function defaultPurpose(node: DesignNode): TemplatePurpose {
   const explicit = annotatedPurpose(node.name);
   if (explicit) return explicit;
-  if (node.metadata?.backdrop || brandName(node.name)) return "fixed";
-  if (node.kind === "image" || node.kind === "asset") return "fixed";
-  if (node.kind === "shape" && node.appearance.rect.w >= 1200 && node.appearance.rect.h >= 650) return "fixed";
+  if (node.metadata?.backdrop) return "fixed";
   return "content";
+}
+export function hasComponentAncestor(page: DesignPage, node: DesignNode): boolean {
+  let parent = node.parentId;
+  while (parent) {
+    const owner = page.nodes.find(n => n.id === parent);
+    if (!owner) break;
+    if (owner.purpose === "fixed") return false;
+    if (owner.purpose === "component") return true;
+    parent = owner.parentId;
+  }
+  return false;
 }
 export function effectivePurpose(page: DesignPage, node: DesignNode): TemplatePurpose {
   let parent = node.parentId;
@@ -65,9 +73,10 @@ export function effectivePurpose(page: DesignPage, node: DesignNode): TemplatePu
     if (owner.purpose === "fixed") return "fixed";
     parent = owner.parentId;
   }
-  return node.purpose ?? defaultPurpose(node);
+  return node.purpose ?? (hasComponentAncestor(page, node) ? "content" : defaultPurpose(node));
 }
 export function effectiveLock(page: DesignPage, node: DesignNode): "all" | "content" | undefined {
+  if (hasComponentAncestor(page, node)) return node.lock;
   return effectivePurpose(page, node) === "fixed" ? "all" : node.lock;
 }
 const overlap = (a: DesignRect, b: DesignRect): number => Math.max(0, Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x))*Math.max(0,Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y));
@@ -90,7 +99,7 @@ export function checkFixedProtection(before: DesignPage, after: DesignPage, befo
   const beforeIndex = new Map(before.nodes.map((n,i) => [n.id,i]));
   const afterIndex = new Map(after.nodes.map((n,i) => [n.id,i]));
   const oldById = new Map(before.nodes.map(n => [n.id,n]));
-  for (const fixed of before.nodes.filter(n => effectivePurpose(before,n) === "fixed" && !n.hidden)) {
+  for (const fixed of before.nodes.filter(n => effectivePurpose(before,n) === "fixed" && !hasComponentAncestor(before,n) && !n.hidden)) {
     const next = after.nodes.find(n => n.id === fixed.id);
     if (!next) throw new Error(`Fixed element removed: ${fixed.id}`);
     // An ancestor's reordering can change paint order even if each object's attributes remain unchanged.
@@ -114,19 +123,10 @@ export function checkFixedProtection(before: DesignPage, after: DesignPage, befo
   return warnings;
 }
 export function applyDefaultPolicies(document: DesignDocument): void {
-  // Repeated identical top-of-page words are commonly brand headers. Do not infer permission from position.
-  const repeated = new Map<string, Set<string>>();
-  for (const page of document.pages) for (const n of page.nodes) {
-    const text = n.appearance.text?.paragraphs.map(p=>p.runs.map(r=>r.text).join("")).join(" ").trim();
-    if (text && text.length <= 80 && n.appearance.rect.y < 100 && !annotatedPurpose(n.name)) {
-      if (!repeated.has(text)) repeated.set(text,new Set()); repeated.get(text)!.add(page.id);
-    }
-  }
   for (const page of document.pages) for (const node of page.nodes) {
     if (node.purpose) continue;
-    const parent = page.nodes.find(n=>n.id===node.parentId);
-    const text = node.appearance.text?.paragraphs.map(p=>p.runs.map(r=>r.text).join("")).join(" ").trim();
-    node.purpose = annotatedPurpose(node.name) ?? (brandName(node.name) ? "fixed" : parent?.purpose === "reference" || parent?.purpose === "content" && annotatedPurpose(parent.name) ? parent.purpose
-      : text && !/\{\{[^{}]+\}\}/.test(text) && (repeated.get(text)?.size ?? 0) >= 2 ? "fixed" : defaultPurpose(node));
+    if (hasComponentAncestor(page, node)) { node.purpose = annotatedPurpose(node.name) ?? "content"; continue; }
+    const parent = page.nodes.find(n => n.id === node.parentId);
+    node.purpose = annotatedPurpose(node.name) ?? (parent?.purpose === "reference" ? "reference" : defaultPurpose(node));
   }
 }

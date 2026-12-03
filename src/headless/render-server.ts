@@ -54,7 +54,7 @@ function integer(value: string | null, fallback: number, name: string, min: numb
 }
 
 export function createRenderServer(options: RenderServerOptions = {}): Server {
-  const maxBody = options.maxBodyBytes ?? 50 * 1048576;
+  const maxBody = options.maxBodyBytes ?? 100 * 1048576;
   const maxQueue = options.maxQueue ?? 16;
   const thumbnailWidth = options.thumbnailWidth ?? 480;
 

@@ -89,7 +89,11 @@ export function createDesignConverter(runtime: DesignRuntime) {
       if (!request.html) throw new Error("apply requires a complete HTML document");
       const resolveAssets = (source: string) => {
         const html = parseDesignHtml(source);
-        for (const image of Array.from(html.querySelectorAll("img"))) {
+        const imgs = [
+          ...Array.from(html.querySelectorAll("img")),
+          ...Array.from(html.querySelectorAll("template")).flatMap(t => Array.from((t as HTMLTemplateElement).content.querySelectorAll("img"))),
+        ];
+        for (const image of imgs) {
           const src = image.getAttribute("src") ?? "";
           if (!src.startsWith("design-asset:")) continue;
           const id = decodeURIComponent(src.slice("design-asset:".length));

@@ -408,6 +408,44 @@ class PasteCommand implements Command {
   }
 }
 
+class StructureSwapCommand implements Command {
+  constructor(
+    public readonly label: string,
+    private slide: Slide,
+    private part: string,
+    private beforeElements: SlideElement[],
+    private afterElements: SlideElement[],
+    private removedOwners: ElementSource[],
+    private inserted: InsertedShape[],
+    private relAdds: RelAdd[],
+    private orderMoves: Array<{ shapeId: string; op: OrderOp }>,
+    private prevSelection: Set<string>,
+    private nextSelection: Set<string>,
+    private editor: SlideEditor,
+    private host: EditorHost
+  ) {}
+
+  apply(): void {
+    const structure = this.host.structure();
+    this.slide.elements = [...this.afterElements];
+    for (const add of this.relAdds) pushItem(structure.relAdds, this.part, add);
+    for (const ins of this.inserted) pushItem(structure.inserts, this.part, ins);
+    for (const move of this.orderMoves) pushItem(structure.orders, this.part, move);
+    this.editor.setSelectionKeys(this.nextSelection);
+    this.editor.afterCommand(this.slide, [...this.removedOwners]);
+  }
+
+  revert(): void {
+    const structure = this.host.structure();
+    this.slide.elements = [...this.beforeElements];
+    for (const _ of this.orderMoves) popItem(structure.orders, this.part);
+    for (const _ of this.inserted) popItem(structure.inserts, this.part);
+    for (const _ of this.relAdds) popItem(structure.relAdds, this.part);
+    this.editor.setSelectionKeys(this.prevSelection);
+    this.editor.afterCommand(this.slide, [...this.removedOwners]);
+  }
+}
+
 interface ClipboardEntry {
   templatePolicies?: Record<string, TemplateNodeSemantics>;
   object: { source: ElementSource; isGroup: boolean; depth: number };
@@ -630,8 +668,10 @@ export class SlideEditor {
     body: HTMLDivElement;
     before: TextParagraph[];
   } | null = null;
+  private readOnly: boolean;
 
   constructor(private host: EditorHost) {
+    this.readOnly = !!host.readOnly;
     const container = host.container;
     this.layer = this.div("edit-layer");
     this.guideLayer = this.div("edit-guides");
@@ -656,21 +696,51 @@ export class SlideEditor {
     container.appendChild(this.layer);
     this.toolbar = new FormatToolbar(this.layer, format => this.applyFormat(format));
 
-    if (!host.readOnly) {
-      container.addEventListener("pointerdown", e => this.onPointerDown(e));
-      container.addEventListener("pointermove", e => this.onPointerMove(e));
-      container.addEventListener("pointerup", e => this.onPointerUp(e));
-      container.addEventListener("pointercancel", e => this.onPointerUp(e));
-      container.addEventListener("pointerleave", () => this.setHover(null));
-      container.addEventListener("dblclick", e => this.onDoubleClick(e));
-      container.addEventListener("contextmenu", e => this.openMenu(e));
-      document.addEventListener("keydown", this.onDocumentKeyDown);
-      document.addEventListener("selectionchange", this.onDocumentSelectionChange);
-    } else {
+    container.addEventListener("pointerdown", e => this.onPointerDown(e));
+    container.addEventListener("pointermove", e => this.onPointerMove(e));
+    container.addEventListener("pointerup", e => this.onPointerUp(e));
+    container.addEventListener("pointercancel", e => this.onPointerUp(e));
+    container.addEventListener("pointerleave", () => this.setHover(null));
+    container.addEventListener("dblclick", e => this.onDoubleClick(e));
+    container.addEventListener("contextmenu", e => this.openMenu(e));
+    document.addEventListener("pointerdown", this.onDocumentPointerDown, true);
+    document.addEventListener("keydown", this.onDocumentKeyDown);
+    document.addEventListener("selectionchange", this.onDocumentSelectionChange);
+    window.addEventListener("pointerup", this.onWindowPointerUp);
+    window.addEventListener("pointercancel", this.onWindowPointerUp);
+    window.addEventListener("blur", this.onWindowBlur);
+    this.syncReadOnlyLayer();
+    this.history.subscribe(() => this.emit());
+  }
+
+  private syncReadOnlyLayer(): void {
+    if (this.readOnly) {
       this.layer.setAttribute("inert", "");
       this.layer.setAttribute("aria-hidden", "true");
+    } else {
+      this.layer.removeAttribute("inert");
+      this.layer.removeAttribute("aria-hidden");
     }
-    this.history.subscribe(() => this.emit());
+  }
+
+  /** Toggle user editing interactions without dropping the loaded presentation or programmatic AI edits. */
+  public setReadOnly(readOnly: boolean): void {
+    const next = !!readOnly;
+    if (this.readOnly === next) return;
+    this.readOnly = next;
+    if (next) {
+      this.closeMenu();
+      this.finishActiveInteraction();
+      this.setHover(null);
+    }
+    this.syncReadOnlyLayer();
+    this.paintOverlay();
+  }
+
+  /** Commit any active typing and cancel any uncommitted drag immediately. */
+  public finishActiveInteraction(): void {
+    if (this.textSession) this.endTextEdit();
+    if (this.drag) this.cancelDrag();
   }
 
   /** In-progress typing/dragging has not entered history yet. Do not replace its document. */
@@ -678,14 +748,33 @@ export class SlideEditor {
 
   private onDocumentKeyDown = (e: KeyboardEvent) => this.onKeyDown(e);
 
+  private onDocumentPointerDown = (e: PointerEvent) => {
+    if (!this.textSession) return;
+    if ((e.target as Element | null)?.closest?.(".edit-text, .format-toolbar")) return;
+    this.endTextEdit();
+  };
+
+  private onWindowPointerUp = (e: PointerEvent) => {
+    if (this.drag) this.onPointerUp(e);
+  };
+
+  private onWindowBlur = () => {
+    if (this.textSession) this.endTextEdit();
+    if (this.drag) this.cancelDrag();
+  };
+
   private onDocumentSelectionChange = () => {
-    if (this.textSession) this.updateToolbar();
+    if (!this.readOnly && this.textSession) this.updateToolbar();
   };
 
   /** Detach from the page: remove the overlay and the document-level listeners. */
   public dispose(): void {
+    document.removeEventListener("pointerdown", this.onDocumentPointerDown, true);
     document.removeEventListener("keydown", this.onDocumentKeyDown);
     document.removeEventListener("selectionchange", this.onDocumentSelectionChange);
+    window.removeEventListener("pointerup", this.onWindowPointerUp);
+    window.removeEventListener("pointercancel", this.onWindowPointerUp);
+    window.removeEventListener("blur", this.onWindowBlur);
     this.layer.remove();
     this.listeners.clear();
   }
@@ -740,6 +829,8 @@ export class SlideEditor {
   public layout(): void {
     const slide = this.host.getSlide();
     if (slide && this.selectionSlideId !== slide.id) {
+      if (this.textSession && this.textSession.slide.id !== slide.id) this.endTextEdit();
+      if (this.drag && this.drag.slide.id !== slide.id) this.cancelDrag();
       this.selection.clear();
       this.entered = [];
       this.selectionSlideId = slide.id;
@@ -1544,9 +1635,374 @@ export class SlideEditor {
     this.emit();
   }
 
+  public setSelectionKeys(keys: Set<string>): void {
+    this.selection = new Set(keys);
+  }
+
+  public canGroup(slide: Slide | null = this.host.getSlide()): boolean {
+    if (!slide || this.entered.length > 0) return false;
+    const selected = this.selectedObjects(slide);
+    if (selected.length < 2) return false;
+    // OOXML <p:grpSp> cannot contain <p:graphicFrame> (tables/charts).
+    return !selected.some(obj => obj.depth > 0 || obj.elements.some(el => el.type === "chart" || el.type === "table"));
+  }
+
+  public canUngroup(slide: Slide | null = this.host.getSlide()): boolean {
+    if (!slide || this.entered.length > 0) return false;
+    return this.selectedObjects(slide).some(obj => obj.isGroup && obj.depth === 0);
+  }
+
+  /** Wrap 2+ selected top-level objects into a native <p:grpSp> (Ctrl+G). */
+  public async groupSelection(): Promise<boolean> {
+    const slide = this.host.getSlide();
+    if (!slide?.part || !this.canGroup(slide)) return false;
+    if (this.textSession) this.endTextEdit();
+    const part = slide.part;
+    const allObjects = this.objects(slide);
+    const selected = allObjects.filter(obj => this.selection.has(obj.key));
+    if (selected.length < 2) return false;
+
+    const entries: ClipboardEntry[] = [];
+    for (const object of selected) {
+      const snapshot = await this.host.materialize(object.source);
+      if (!snapshot) return false;
+      entries.push({
+        object: { source: object.source, isGroup: object.isGroup, depth: object.depth },
+        xml: snapshot.xml,
+        relationships: snapshot.relationships,
+        templatePolicies: snapshot.templatePolicies,
+        elements: JSON.parse(JSON.stringify(object.elements)),
+      });
+    }
+
+    const base = this.slideTransform(slide);
+    const box = union(selected.map(o => o.rect));
+    const ox = Math.round(box.x / base.scaleX);
+    const oy = Math.round(box.y / base.scaleY);
+    const cx = Math.max(1, Math.round(box.w / base.scaleX));
+    const cy = Math.max(1, Math.round(box.h / base.scaleY));
+    const groupId = this.host.allocateShapeId(part);
+    const groupRef: GroupRef = {
+      shapeId: groupId,
+      name: "组合",
+      xform: { scaleX: base.scaleX, scaleY: base.scaleY, offsetX: 0, offsetY: 0 },
+      origRect: cloneRect(box),
+    };
+
+    const P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const doc = new DOMParser().parseFromString(
+      `<p:grpSp xmlns:p="${P_NS}" xmlns:a="${A_NS}" xmlns:r="${R_NS}">`
+        + `<p:nvGrpSpPr><p:cNvPr id="${groupId}" name="组合"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>`
+        + `<p:grpSpPr><a:xfrm><a:off x="${ox}" y="${oy}"/><a:ext cx="${cx}" cy="${cy}"/><a:chOff x="${ox}" y="${oy}"/><a:chExt cx="${cx}" cy="${cy}"/></a:xfrm></p:grpSpPr>`
+        + `</p:grpSp>`,
+      "application/xml"
+    );
+    const grpRoot = doc.documentElement;
+    const relAdds: RelAdd[] = [];
+    const groupedElements: SlideElement[] = [];
+    const templatePolicies: Record<string, TemplateNodeSemantics> = {
+      [groupId]: { purpose: "content", name: "组合" },
+    };
+    const stamp = Date.now().toString(36);
+
+    for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+      const entry = entries[eIdx];
+      const { ids, adds } = await this.host.resolveRelationships(part, entry.object.source.part, entry.relationships);
+      relAdds.push(...adds);
+      const remapped = remapShapeXml(entry.xml, () => this.host.allocateShapeId(part), ids);
+      const childDoc = new DOMParser().parseFromString(remapped.xml, "application/xml");
+      if (childDoc.getElementsByTagName("parsererror").length > 0) return false;
+      grpRoot.appendChild(doc.importNode(childDoc.documentElement, true));
+
+      if (entry.templatePolicies) {
+        for (const [oldId, policy] of Object.entries(entry.templatePolicies)) {
+          const newId = remapped.idMap.get(oldId);
+          if (newId) {
+            // Grouping relaxes conservative fixed asset defaults so icons/shapes inside a card can be cloned together.
+            templatePolicies[newId] = {
+              ...policy,
+              purpose: policy.purpose === "reference" ? "reference" : "content",
+            };
+          }
+        }
+      }
+
+      const nestedRefs = new Map<string, GroupRef>();
+      for (let mIdx = 0; mIdx < entry.elements.length; mIdx++) {
+        const element: SlideElement = JSON.parse(JSON.stringify(entry.elements[mIdx]));
+        const src = element.source!;
+        const innerGroups = (src.groups || []).map(g => {
+          let ref = nestedRefs.get(g.shapeId);
+          if (!ref) {
+            ref = {
+              ...g,
+              shapeId: remapped.idMap.get(g.shapeId) || g.shapeId,
+              origRect: cloneRect(g.origRect),
+            };
+            nestedRefs.set(g.shapeId, ref);
+          }
+          return ref;
+        });
+        element.source = {
+          part,
+          shapeId: remapped.idMap.get(src.shapeId) || src.shapeId,
+          ...(src.name ? { name: src.name } : {}),
+          xform: src.xform,
+          ...(src.readOnlyText ? { readOnlyText: true } : {}),
+          groups: [groupRef, ...innerGroups],
+        };
+        element.id = `${element.id}_g${stamp}_${eIdx}_${mIdx}`;
+        groupedElements.push(element);
+      }
+    }
+
+    const selectedElements = new Set(selected.flatMap(o => o.elements));
+    const beforeElements = [...slide.elements];
+    let lastSelectedIdx = -1;
+    beforeElements.forEach((el, idx) => {
+      if (selectedElements.has(el)) lastSelectedIdx = idx;
+    });
+    const afterElements: SlideElement[] = [];
+    beforeElements.forEach((el, idx) => {
+      if (!selectedElements.has(el)) afterElements.push(el);
+      if (idx === lastSelectedIdx) afterElements.push(...groupedElements);
+    });
+
+    const selectedKeySet = new Set(selected.map(o => o.key));
+    const lastSelectedObjIdx = allObjects.reduce((acc, obj, idx) => (selectedKeySet.has(obj.key) ? idx : acc), -1);
+    const remainingAbove = allObjects.slice(lastSelectedObjIdx + 1).filter(obj => !selectedKeySet.has(obj.key)).length;
+    const orderMoves: Array<{ shapeId: string; op: OrderOp }> = Array.from({ length: remainingAbove }, () => ({
+      shapeId: groupId,
+      op: "backward" as const,
+    }));
+
+    const prevSelection = new Set(this.selection);
+    const nextSelection = new Set([`${part}|${groupId}`]);
+    const inserted: InsertedShape = {
+      id: groupId,
+      xml: new XMLSerializer().serializeToString(grpRoot),
+      templatePolicies,
+    };
+    const command = new StructureSwapCommand(
+      "组合",
+      slide,
+      part,
+      beforeElements,
+      afterElements,
+      selected.map(o => o.source),
+      [inserted],
+      relAdds,
+      orderMoves,
+      prevSelection,
+      nextSelection,
+      this,
+      this.host
+    );
+    this.entered = [];
+    command.apply();
+    this.history.record(command);
+    return true;
+  }
+
+  /** Unwrap selected top-level <p:grpSp> groups back into sibling shapes (Ctrl+Shift+G). */
+  public async ungroupSelection(): Promise<boolean> {
+    const slide = this.host.getSlide();
+    if (!slide?.part || !this.canUngroup(slide)) return false;
+    if (this.textSession) this.endTextEdit();
+    const part = slide.part;
+    const allObjects = this.objects(slide);
+    const targetGroups = allObjects.filter(obj => this.selection.has(obj.key) && obj.isGroup && obj.depth === 0);
+    if (targetGroups.length === 0) return false;
+
+    const SHAPE_TAGS = new Set(["sp", "pic", "cxnSp", "grpSp", "graphicFrame"]);
+    const directChild = (el: Element, local: string): Element | null =>
+      Array.from(el.children).find(c => c.localName === local) ?? null;
+    const base = this.slideTransform(slide);
+    const stamp = Date.now().toString(36);
+
+    const beforeElements = [...slide.elements];
+    const replacements = new Map<SceneObject, SlideElement[]>();
+    const insertedList: InsertedShape[] = [];
+    const relAdds: RelAdd[] = [];
+    const orderMoves: Array<{ shapeId: string; op: OrderOp }> = [];
+    const nextSelection = new Set<string>(
+      [...this.selection].filter(k => !targetGroups.some(g => g.key === k))
+    );
+
+    for (let gIdx = 0; gIdx < targetGroups.length; gIdx++) {
+      const groupObj = targetGroups[gIdx];
+      const snapshot = await this.host.materialize(groupObj.source);
+      if (!snapshot) continue;
+      const { ids, adds } = await this.host.resolveRelationships(part, groupObj.source.part, snapshot.relationships);
+      relAdds.push(...adds);
+
+      const grpDoc = new DOMParser().parseFromString(snapshot.xml, "application/xml");
+      const grpRoot = grpDoc.documentElement;
+      if (grpDoc.getElementsByTagName("parsererror").length > 0 || grpRoot.localName !== "grpSp") continue;
+
+      const grpSpPr = directChild(grpRoot, "grpSpPr");
+      const grpXfrm = grpSpPr ? directChild(grpSpPr, "xfrm") : null;
+      const numAttr = (parent: Element | null, tag: string, attr: string, fallback: number) => {
+        const node = parent ? directChild(parent, tag) : null;
+        const v = node ? Number.parseInt(node.getAttribute(attr) || "", 10) : Number.NaN;
+        return Number.isFinite(v) ? v : fallback;
+      };
+      const offX = numAttr(grpXfrm, "off", "x", 0);
+      const offY = numAttr(grpXfrm, "off", "y", 0);
+      const extCx = Math.max(1, numAttr(grpXfrm, "ext", "cx", 1));
+      const extCy = Math.max(1, numAttr(grpXfrm, "ext", "cy", 1));
+      const chOffX = numAttr(grpXfrm, "chOff", "x", 0);
+      const chOffY = numAttr(grpXfrm, "chOff", "y", 0);
+      const chExtCx = Math.max(1, numAttr(grpXfrm, "chExt", "cx", extCx));
+      const chExtCy = Math.max(1, numAttr(grpXfrm, "chExt", "cy", extCy));
+      const sx = extCx / chExtCx;
+      const sy = extCy / chExtCy;
+
+      const childNodes = Array.from(grpRoot.children).filter(c => SHAPE_TAGS.has(c.localName));
+      const ungroupedElements: SlideElement[] = [];
+      const childIdsForGroup: string[] = [];
+
+      for (let cIdx = 0; cIdx < childNodes.length; cIdx++) {
+        const rawChild = childNodes[cIdx].cloneNode(true) as Element;
+        // Transform child's own xfrm from group child-space into slide EMU space.
+        const holder = rawChild.localName === "grpSp"
+          ? directChild(rawChild, "grpSpPr")
+          : rawChild.localName === "graphicFrame"
+            ? rawChild
+            : directChild(rawChild, "spPr");
+        const xfrm = holder ? directChild(holder, "xfrm") : null;
+        if (xfrm) {
+          const cOff = directChild(xfrm, "off");
+          const cExt = directChild(xfrm, "ext");
+          if (cOff && cExt) {
+            const cx0 = Number.parseInt(cOff.getAttribute("x") || "0", 10) || 0;
+            const cy0 = Number.parseInt(cOff.getAttribute("y") || "0", 10) || 0;
+            const cw0 = Number.parseInt(cExt.getAttribute("cx") || "0", 10) || 0;
+            const ch0 = Number.parseInt(cExt.getAttribute("cy") || "0", 10) || 0;
+            cOff.setAttribute("x", String(Math.round(offX + (cx0 - chOffX) * sx)));
+            cOff.setAttribute("y", String(Math.round(offY + (cy0 - chOffY) * sy)));
+            cExt.setAttribute("cx", String(Math.max(0, Math.round(cw0 * sx))));
+            cExt.setAttribute("cy", String(Math.max(0, Math.round(ch0 * sy))));
+          }
+        }
+
+        const oldChildId = Array.from(rawChild.children)
+          .find(n => n.localName.startsWith("nv"))
+          ?.getElementsByTagNameNS("*", "cNvPr")[0]
+          ?.getAttribute("id") || "";
+        const serializedChild = new XMLSerializer().serializeToString(rawChild);
+        const remapped = remapShapeXml(serializedChild, () => this.host.allocateShapeId(part), ids);
+        const newTopId = remapped.idMap.get(oldChildId);
+        if (!newTopId) continue;
+
+        const childPolicies: Record<string, TemplateNodeSemantics> = {};
+        if (snapshot.templatePolicies) {
+          for (const [oldId, policy] of Object.entries(snapshot.templatePolicies)) {
+            const mappedId = remapped.idMap.get(oldId);
+            if (mappedId) childPolicies[mappedId] = { ...policy };
+          }
+        }
+        insertedList.push({
+          id: newTopId,
+          xml: remapped.xml,
+          ...(Object.keys(childPolicies).length ? { templatePolicies: childPolicies } : {}),
+        });
+        childIdsForGroup.push(newTopId);
+        nextSelection.add(`${part}|${newTopId}`);
+
+        const matchingElements = groupObj.elements.filter(el => {
+          const gs = el.source?.groups || [];
+          return rawChild.localName === "grpSp"
+            ? gs[1]?.shapeId === oldChildId
+            : gs.length === 1 && el.source?.shapeId === oldChildId;
+        });
+        const nestedRefs = new Map<string, GroupRef>();
+        matchingElements.forEach((origEl, mIdx) => {
+          const cloneEl: SlideElement = JSON.parse(JSON.stringify(origEl));
+          const src = cloneEl.source!;
+          const remainingGroups = (src.groups || []).slice(1).map((g, level) => {
+            let ref = nestedRefs.get(g.shapeId);
+            if (!ref) {
+              ref = {
+                ...g,
+                shapeId: remapped.idMap.get(g.shapeId) || g.shapeId,
+                xform: level === 0 ? { ...base } : g.xform,
+                origRect: cloneRect(g.origRect),
+              };
+              nestedRefs.set(g.shapeId, ref);
+            }
+            return ref;
+          });
+          cloneEl.source = {
+            part,
+            shapeId: remapped.idMap.get(src.shapeId) || src.shapeId,
+            ...(src.name ? { name: src.name } : {}),
+            xform: remainingGroups.length === 0 ? { ...base } : src.xform,
+            ...(src.readOnlyText ? { readOnlyText: true } : {}),
+            ...(remainingGroups.length ? { groups: remainingGroups } : {}),
+          };
+          cloneEl.id = `${cloneEl.id}_u${stamp}_${gIdx}_${cIdx}_${mIdx}`;
+          ungroupedElements.push(cloneEl);
+        });
+      }
+
+      replacements.set(groupObj, ungroupedElements);
+      const objIdx = allObjects.indexOf(groupObj);
+      const unselectedAbove = allObjects
+        .slice(objIdx + 1)
+        .filter(o => !targetGroups.includes(o)).length;
+      for (const childId of childIdsForGroup) {
+        for (let k = 0; k < unselectedAbove; k++) {
+          orderMoves.push({ shapeId: childId, op: "backward" });
+        }
+      }
+    }
+
+    if (insertedList.length === 0) return false;
+    const elementToGroup = new Map<SlideElement, SceneObject>();
+    for (const [grp, _] of replacements) {
+      for (const el of grp.elements) elementToGroup.set(el, grp);
+    }
+    const emittedGroups = new Set<SceneObject>();
+    const afterElements: SlideElement[] = [];
+    for (const el of beforeElements) {
+      const ownerGrp = elementToGroup.get(el);
+      if (!ownerGrp) {
+        afterElements.push(el);
+      } else if (!emittedGroups.has(ownerGrp)) {
+        emittedGroups.add(ownerGrp);
+        afterElements.push(...(replacements.get(ownerGrp) || []));
+      }
+    }
+
+    const prevSelection = new Set(this.selection);
+    const command = new StructureSwapCommand(
+      "取消组合",
+      slide,
+      part,
+      beforeElements,
+      afterElements,
+      targetGroups.map(g => g.source),
+      insertedList,
+      relAdds,
+      orderMoves,
+      prevSelection,
+      nextSelection,
+      this,
+      this.host
+    );
+    this.entered = [];
+    command.apply();
+    this.history.record(command);
+    return true;
+  }
+
   // ------------------------------------------------------------ context menu
 
   private openMenu(event: MouseEvent): void {
+    if (this.readOnly) return;
     const slide = this.host.getSlide();
     if (!slide) return;
     event.preventDefault();
@@ -1566,6 +2022,8 @@ export class SlideEditor {
     }
 
     const hasSelection = this.selection.size > 0;
+    const canGroupNow = this.canGroup(slide);
+    const canUngroupNow = this.canUngroup(slide);
     const item = (label: string, hint: string, enabled: boolean, run: () => void) => ({ label, hint, enabled, run });
     const groups: Array<Array<ReturnType<typeof item>>> = [
       [
@@ -1573,6 +2031,10 @@ export class SlideEditor {
         item("复制", "Ctrl+C", hasSelection, () => void this.copy()),
         item("粘贴", "Ctrl+V", this.hasClipboard(), () => void this.paste()),
         item("创建副本", "Ctrl+D", hasSelection, () => void this.duplicate())
+      ],
+      [
+        item("组合", "Ctrl+G", canGroupNow, () => void this.groupSelection()),
+        item("取消组合", "Ctrl+Shift+G", canUngroupNow, () => void this.ungroupSelection())
       ],
       [
         item("置于顶层", "Ctrl+Shift+]", hasSelection, () => this.arrange("front")),
@@ -1800,9 +2262,10 @@ export class SlideEditor {
   // ----------------------------------------------------------------- input
 
   private onPointerDown(event: PointerEvent): void {
-    if (event.button !== 0) return;
+    if (this.readOnly || event.button !== 0) return;
     if ((event.target as Element).closest?.(".edit-text, .format-toolbar")) return;
     if (this.textSession) this.endTextEdit();
+    if (this.drag) this.cancelDrag();
     const slide = this.host.getSlide();
     if (!slide) return;
     event.preventDefault();
@@ -1882,6 +2345,7 @@ export class SlideEditor {
   }
 
   private onPointerMove(event: PointerEvent): void {
+    if (this.readOnly) return;
     const slide = this.host.getSlide();
     if (!slide) return;
     const point = this.point(event);
@@ -1952,7 +2416,35 @@ export class SlideEditor {
     this.emit();
   }
 
+  private cancelDrag(): void {
+    const drag = this.drag;
+    if (!drag) return;
+    this.drag = null;
+    this.guides = [];
+    this.host.endDrag();
+    if (drag.kind === "draw") {
+      this.drawBox.style.display = "none";
+    } else if (drag.kind === "marquee") {
+      this.marqueeBox.style.display = "none";
+    } else if (drag.kind === "rotate") {
+      for (const item of drag.items) setRotation(item.element, item.before);
+      this.host.invalidate(drag.slide);
+    } else {
+      for (const item of drag.items) item.element.rect = cloneRect(item.before);
+      this.host.invalidate(drag.slide);
+    }
+    this.badge.style.display = "none";
+    this.paintOverlay();
+    this.emit();
+  }
+
   private onKeyDown(event: KeyboardEvent): void {
+    if (this.readOnly) return;
+    if (event.key === "Escape" && this.textSession) {
+      event.preventDefault();
+      this.endTextEdit();
+      return;
+    }
     const target = event.target;
     if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
     const slide = this.host.getSlide();
@@ -1985,6 +2477,10 @@ export class SlideEditor {
     } else if (mod && key === "d" && this.selection.size > 0) {
       event.preventDefault();
       void this.duplicate();
+    } else if (mod && key === "g" && this.selection.size > 0) {
+      event.preventDefault();
+      if (event.shiftKey) void this.ungroupSelection();
+      else void this.groupSelection();
     } else if (mod && (event.code === "BracketRight" || event.code === "BracketLeft") && this.selection.size > 0) {
       event.preventDefault();
       const up = event.code === "BracketRight";
@@ -2225,6 +2721,7 @@ export class SlideEditor {
   // ------------------------------------------------------------ text editing
 
   private onDoubleClick(event: MouseEvent): void {
+    if (this.readOnly) return;
     if ((event.target as Element).closest?.(".edit-text")) return;
     const slide = this.host.getSlide();
     if (!slide) return;
@@ -2298,6 +2795,12 @@ export class SlideEditor {
       });
     });
     editable.addEventListener("dragstart", event => event.preventDefault());
+    editable.addEventListener("blur", event => {
+      if (this.textSession?.body !== editable) return;
+      const next = event.relatedTarget;
+      if (next instanceof Node && (shell.contains(next) || this.toolbar.element.contains(next))) return;
+      this.endTextEdit();
+    });
 
     this.layer.appendChild(shell);
     this.textSession = { slide, element, shell, body: editable, before: cloneParagraphs(paragraphs) };

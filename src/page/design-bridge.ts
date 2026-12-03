@@ -7,7 +7,7 @@ import type { DesignDocument } from "../design/model";
 import { projectPage } from "../design/projection";
 import type { DesignRequest } from "../design/service-core";
 import type { ToolResult } from "../api/tools";
-import { parseDesignHtml } from "../design/html-document";
+import { normalizeInlineSvgElement, parseDesignHtml } from "../design/html-document";
 import { editHtmlSource } from "../design/html-edits";
 
 export interface DesignViewer {
@@ -133,44 +133,71 @@ export class DesignBridge {
       const design = await this.current(), selected = design.pages[page - 1];
       if (!selected) throw new Error("Invalid page number");
       const html = parseDesignHtml(this.html.get(selected.id)!);
+      const editedIds = new Set(edits.map(e => e.nodeId).filter(Boolean));
       for (const edit of edits) {
         const element = edit.nodeId ? Array.from(html.querySelectorAll<HTMLElement>("[data-id]")).find(n=>n.dataset.id===edit.nodeId) : html.body;
         if (!element) throw new Error(`Unknown template node: ${edit.nodeId}`);
+        const wasComponent = element.getAttribute("data-purpose") === "component";
         const attrs: Record<string,string> = edit.nodeId ? {purpose:"data-purpose",note:"data-note",slot:"data-slot"} : {role:"data-page-role",layoutName:"data-layout-name",note:"data-page-note",fill:"data-page-fill"};
         for (const [key,attr] of Object.entries(attrs)) if (key in edit) {
           const value = (edit as unknown as Record<string,string>)[key];
           if (value) element.setAttribute(attr,value); else element.removeAttribute(attr);
         }
+        // Promoting a group to a reusable component automatically relaxes conservative fixed defaults on its members.
+        if (edit.nodeId && edit.purpose === "component" && !wasComponent && element.dataset.kind === "group") {
+          for (const desc of Array.from(element.querySelectorAll<HTMLElement>("[data-id]"))) {
+            if (!editedIds.has(desc.dataset.id) && desc.getAttribute("data-purpose") === "fixed") {
+              desc.setAttribute("data-purpose", "content");
+            }
+          }
+        }
       }
       return this.execute("apply_html", {expected_revision:design.revision,html:"<!doctype html>"+html.documentElement.outerHTML}, true);
     } catch(error) { return {ok:false,content:[{type:"text",text:error instanceof Error?error.message:String(error)}]}; }
   }
-  /** Human author form operation: wrap sibling objects in a new group, the block a layout-fill page repeats, and give it its slot. */
-  async groupTemplateNodes(page: number, nodeIds: string[], slot?: string): Promise<ToolResult> {
+  /** Human author form operation: wrap sibling objects in a new group (reusable component, layout block, or plain group). */
+  async groupTemplateNodes(page: number, nodeIds: string[], slot?: string, purpose?: TemplateSemanticEdit["purpose"]): Promise<ToolResult> {
     try {
       if (this.options.mode !== "template-authoring") throw new Error("TEMPLATE_PERMISSION: not a template authoring editor");
       if (this.running) throw new Error("Design conversion is already running");
       const design = await this.current(), selected = design.pages[page - 1];
       if (!selected) throw new Error("Invalid page number");
-      if (nodeIds.length < 2) throw new Error("选择两个以上的元素再组成块");
-      const html = parseDesignHtml(this.html.get(selected.id)!);
+      if (nodeIds.length < 2) throw new Error("选择两个以上的元素再编组");
+      const nodeModels = nodeIds.map(id => selected.nodes.find(n => n.id === id));
+      if (nodeModels.some(n => n?.metadata?.backdrop || n?.hidden)) throw new Error("母版底图或隐藏对象不能编组");
+      // Unlock any fixed members (e.g. conservative image/asset defaults) in-place before rebuilding them inside the new group.
+      const prelimHtml = parseDesignHtml(this.html.get(selected.id)!);
+      const prelimById = new Map(Array.from(prelimHtml.querySelectorAll<HTMLElement>("[data-id]")).map(n => [n.dataset.id!, n]));
+      const prelimMembers = nodeIds.map(id => { const el = prelimById.get(id); if (!el) throw new Error(`Unknown template node: ${id}`); return el; });
+      const prelimParent = prelimMembers[0].parentElement!;
+      if (prelimMembers.some(el => el.parentElement !== prelimParent)) throw new Error("只能把同一层的元素编成一组");
+      const lockedToRelax = prelimMembers
+        .flatMap(el => [el, ...Array.from(el.querySelectorAll<HTMLElement>("[data-id]"))])
+        .filter(el => el.getAttribute("data-purpose") === "fixed" || el.hasAttribute("data-locked"))
+        .map(el => selected.nodes.find(n => n.id === el.dataset.id))
+        .filter((n): n is NonNullable<typeof n> => !!n && !n.metadata?.backdrop && !n.hidden);
+      if (lockedToRelax.length > 0) {
+        const unlocked = await this.updateTemplateSemantics(page, lockedToRelax.map(n => ({ nodeId: n.id, purpose: "content", note: n.note, slot: n.slot })));
+        if (!unlocked.ok) return unlocked;
+      }
+
+      const activeDesign = await this.current(), activePage = activeDesign.pages[page - 1];
+      const html = parseDesignHtml(this.html.get(activePage.id)!);
       const byId = new Map(Array.from(html.querySelectorAll<HTMLElement>("[data-id]")).map(n => [n.dataset.id!, n]));
       const members = nodeIds.map(id => { const el = byId.get(id); if (!el) throw new Error(`Unknown template node: ${id}`); return el; });
       const parent = members[0].parentElement!;
-      if (members.some(el => el.parentElement !== parent)) throw new Error("只能把同一层的元素组成块：先选中同一个组合里的元素");
-      if (members.some(el => el.dataset.locked || el.dataset.purpose === "fixed")) throw new Error("固定元素不能组成块：块里的元素生成时会被复制和移动");
+      const targetPurpose = purpose ?? (slot && /^.+#\d+$/.test(slot) ? "content" : slot ? "component" : "content");
       const px = (el: HTMLElement, key: "left" | "top" | "width" | "height") => parseFloat(el.style[key]) || 0;
       const left = Math.min(...members.map(el => px(el, "left"))), top = Math.min(...members.map(el => px(el, "top")));
       const right = Math.max(...members.map(el => px(el, "left") + px(el, "width"))), bottom = Math.max(...members.map(el => px(el, "top") + px(el, "height")));
       const group = html.createElement("div");
       // New objects are named after their id: keep the names the author sees, unique on the page.
       const replaced = new Set(members.flatMap(el => [el, ...Array.from(el.querySelectorAll<HTMLElement>("[data-id]"))]).map(el => el.dataset.id!));
-      const taken = new Set([...byId.keys(), ...selected.nodes.filter(n => !replaced.has(n.id)).map(n => n.name)]);
+      const taken = new Set([...byId.keys(), ...activePage.nodes.filter(n => !replaced.has(n.id)).map(n => n.name)]);
       const fresh = (name: string) => { let id = `new:${name}`; for (let n = 2; taken.has(id); n++) id = `new:${name}-${n}`; taken.add(id); return id; };
-      group.dataset.id = fresh(slot?.replace(/#\d+$/, "") || "块"); group.dataset.kind = "group";
+      group.dataset.id = fresh(slot?.replace(/#\d+$/, "") || (targetPurpose === "component" ? "卡片组件" : "组合")); group.dataset.kind = "group";
       group.setAttribute("style", `position:absolute;left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`);
-      // Paint order: the block sits where its lowest member was, members keep their own order. Group membership of
-      // existing objects never changes, so the members are rebuilt inside the block and keep their annotations below.
+      // Paint order: the block sits where its lowest member was, members keep their own order.
       const ordered = Array.from(parent.children).filter(el => members.includes(el as HTMLElement)) as HTMLElement[];
       parent.insertBefore(group, ordered[0]);
       const kept = new Map<string, Pick<TemplateSemanticEdit, "purpose" | "note" | "slot">>();
@@ -178,21 +205,75 @@ export class DesignBridge {
         el.style.left = `${px(el, "left") - left}px`; el.style.top = `${px(el, "top") - top}px`;
         for (const node of [el, ...Array.from(el.querySelectorAll<HTMLElement>("[data-id]"))]) {
           node.dataset.id = fresh((node.dataset.name || node.dataset.id!).replace(/^new:/, ""));
-          if (node.dataset.note || node.dataset.slot || node.dataset.purpose === "reference") kept.set(node.dataset.id, { purpose: node.dataset.purpose as TemplateSemanticEdit["purpose"], note: node.dataset.note, slot: node.dataset.slot });
-          for (const attr of ["data-purpose", "data-note", "data-slot"]) node.removeAttribute(attr);
+          const childPurpose = node.dataset.purpose === "reference" ? "reference" : "content";
+          kept.set(node.dataset.id, { purpose: childPurpose, note: node.dataset.note, slot: node.dataset.slot });
+          for (const attr of ["data-purpose", "data-note", "data-slot", "data-locked"]) node.removeAttribute(attr);
         }
         group.appendChild(el);
       }
-      const before = new Set(selected.nodes.map(n => n.id));
-      const grouped = await this.execute("apply_html", { expected_revision: design.revision, html: "<!doctype html>" + html.documentElement.outerHTML }, true);
+      const before = new Set(activePage.nodes.map(n => n.id));
+      const grouped = await this.execute("apply_html", { expected_revision: activeDesign.revision, html: "<!doctype html>" + html.documentElement.outerHTML }, true);
       if (!grouped.ok) return grouped;
       const created = (await this.current()).pages[page - 1].nodes.filter(n => !before.has(n.id));
       const named = (id: string) => created.find(n => n.name === id);
       const block = named(group.dataset.id);
-      if (!block) throw new Error("组合已创建，但没有找到新块；请选中它后再设置块标记");
+      if (!block) throw new Error("组合已创建，但没有找到新组合；请选中它后再设置组件属性");
       const edits: TemplateSemanticEdit[] = Array.from(kept).flatMap(([id, value]) => { const node = named(id); return node ? [{ nodeId: node.id, purpose: value.purpose ?? "content", note: value.note, slot: value.slot }] : []; });
-      if (slot) edits.unshift({ nodeId: block.id, purpose: "content", slot });
+      edits.unshift({ nodeId: block.id, purpose: targetPurpose, ...(slot ? { slot } : {}) });
       return edits.length ? this.updateTemplateSemantics(page, edits) : grouped;
+    } catch(error) { return {ok:false,content:[{type:"text",text:error instanceof Error?error.message:String(error)}]}; }
+  }
+  /** Human author form operation: ungroup a group back into independent sibling elements. */
+  async ungroupTemplateNode(page: number, nodeId: string): Promise<ToolResult> {
+    try {
+      if (this.options.mode !== "template-authoring") throw new Error("TEMPLATE_PERMISSION: not a template authoring editor");
+      if (this.running) throw new Error("Design conversion is already running");
+      const design = await this.current(), selected = design.pages[page - 1];
+      if (!selected) throw new Error("Invalid page number");
+      const prelimHtml = parseDesignHtml(this.html.get(selected.id)!);
+      const prelimGroup = Array.from(prelimHtml.querySelectorAll<HTMLElement>("[data-id]")).find(n => n.dataset.id === nodeId);
+      if (!prelimGroup || prelimGroup.dataset.kind !== "group") throw new Error("选中的元素不是组合");
+      const lockedInGroup = [prelimGroup, ...Array.from(prelimGroup.querySelectorAll<HTMLElement>("[data-id]"))]
+        .filter(el => el.getAttribute("data-purpose") === "fixed" || el.hasAttribute("data-locked"))
+        .map(el => selected.nodes.find(n => n.id === el.dataset.id))
+        .filter((n): n is NonNullable<typeof n> => !!n && !n.metadata?.backdrop && !n.hidden);
+      if (lockedInGroup.length > 0) {
+        const unlocked = await this.updateTemplateSemantics(page, lockedInGroup.map(n => ({ nodeId: n.id, purpose: "content", note: n.note, slot: n.slot })));
+        if (!unlocked.ok) return unlocked;
+      }
+      const activeDesign = await this.current(), activePage = activeDesign.pages[page - 1];
+      const html = parseDesignHtml(this.html.get(activePage.id)!);
+      const byId = new Map(Array.from(html.querySelectorAll<HTMLElement>("[data-id]")).map(n => [n.dataset.id!, n]));
+      const group = byId.get(nodeId);
+      if (!group || group.dataset.kind !== "group") throw new Error("选中的元素不是组合");
+      const parent = group.parentElement!;
+      const px = (el: HTMLElement, key: "left" | "top") => parseFloat(el.style[key]) || 0;
+      const gx = px(group, "left"), gy = px(group, "top");
+      const replaced = new Set([group, ...Array.from(group.querySelectorAll<HTMLElement>("[data-id]"))].map(el => el.dataset.id!));
+      const taken = new Set([...byId.keys(), ...activePage.nodes.filter(n => !replaced.has(n.id)).map(n => n.name)]);
+      const fresh = (name: string) => { let id = `new:${name}`; for (let n = 2; taken.has(id); n++) id = `new:${name}-${n}`; taken.add(id); return id; };
+      const kept = new Map<string, Pick<TemplateSemanticEdit, "purpose" | "note" | "slot">>();
+      for (const child of Array.from(group.children) as HTMLElement[]) {
+        child.style.left = `${px(child, "left") + gx}px`;
+        child.style.top = `${px(child, "top") + gy}px`;
+        for (const node of [child, ...Array.from(child.querySelectorAll<HTMLElement>("[data-id]"))]) {
+          node.dataset.id = fresh((node.dataset.name || node.dataset.id!).replace(/^new:/, ""));
+          if (node.dataset.purpose || node.dataset.note || node.dataset.slot) {
+            const p = node.dataset.purpose as TemplateSemanticEdit["purpose"];
+            kept.set(node.dataset.id, { purpose: p && p !== "component" ? p : "content", note: node.dataset.note, slot: node.dataset.slot });
+          }
+          for (const attr of ["data-purpose", "data-note", "data-slot", "data-locked"]) node.removeAttribute(attr);
+        }
+        parent.insertBefore(child, group);
+      }
+      group.remove();
+      const before = new Set(activePage.nodes.map(n => n.id));
+      const ungrouped = await this.execute("apply_html", { expected_revision: activeDesign.revision, html: "<!doctype html>" + html.documentElement.outerHTML }, true);
+      if (!ungrouped.ok) return ungrouped;
+      const created = (await this.current()).pages[page - 1].nodes.filter(n => !before.has(n.id));
+      const named = (id: string) => created.find(n => n.name === id);
+      const edits: TemplateSemanticEdit[] = Array.from(kept).flatMap(([id, value]) => { const node = named(id); return node ? [{ nodeId: node.id, purpose: value.purpose ?? "content", note: value.note, slot: value.slot }] : []; });
+      return edits.length ? this.updateTemplateSemantics(page, edits) : ungrouped;
     } catch(error) { return {ok:false,content:[{type:"text",text:error instanceof Error?error.message:String(error)}]}; }
   }
   async run(name: string, args: any): Promise<ToolResult> {
@@ -293,7 +374,22 @@ export class DesignBridge {
         // A page edit needs its own metadata; repeating all page semantics on every
         // read grows a twenty-page design session quadratically in context size.
         if (a.page === undefined) return this.result({ ...identity,
-          pages: design.pages.map((p, i) => ({ page: i + 1, id: p.id, nodes: p.nodes.length, semantics: p.semantics ?? {}, semanticsDefined:p.semantics!==undefined })) });
+          pages: design.pages.map((p, i) => {
+            const comps = p.nodes
+              .filter(n => n.kind === "group" && n.purpose === "component")
+              .map((n, idx) => ({
+                name: (n.slot && !/^.+#\d+$/.test(n.slot) ? n.slot : n.name.replace(/^new:/, "").trim()) || `卡片组件${idx + 1}`,
+                ...(n.note ? { note: n.note } : {}),
+              }));
+            return {
+              page: i + 1,
+              id: p.id,
+              nodes: p.nodes.length,
+              semantics: p.semantics ?? {},
+              semanticsDefined: p.semantics !== undefined,
+              ...(comps.length ? { components: comps } : {}),
+            };
+          }) });
         const page = design.pages[a.page - 1];
         if (!Number.isInteger(a.page) || !page) throw new Error("Invalid page number");
         // In generation a layout-fill page is filled from get_layout; its full HTML and node list only cost context.
@@ -327,33 +423,121 @@ export class DesignBridge {
         : { operation: "pages", design: before, expectedRevision: before.revision, commands: a.commands };
       if (request.html?.toLowerCase().includes("<svg")) {
         const html = parseDesignHtml(request.html, true);
-        for (const svg of Array.from(html.querySelectorAll("svg"))) {
-          if (!this.options.convertInlineSvg) throw new Error("Inline SVG conversion is unavailable");
-          const clone = svg.cloneNode(true) as SVGElement;
-          // CSS layout and design metadata stay on the HTML image wrapper; the SVG
-          // artwork itself is sent as a standalone, inert vector document.
-          const paint = new Set(["color","stop-color","stop-opacity","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","opacity","fill-opacity","stroke-opacity"]);
-          const layout = new Set(["width","height","position","left","right","top","bottom","display","margin","margin-left","margin-right","margin-top","margin-bottom","flex","flex-shrink","flex-grow","align-self"]);
-          for (const el of [clone, ...Array.from(clone.querySelectorAll<SVGElement>("*"))]) {
-            const style = el.style;
-            for (const key of Array.from(style)) {
-              if (paint.has(key)) el.setAttribute(key, style.getPropertyValue(key));
-              else if (!(el === clone && layout.has(key))) throw new Error(`Unsupported inline SVG style: ${key}; use SVG presentation attributes`);
-            }
-            el.removeAttribute("style");
-            if (el !== clone && el.hasAttribute("class")) throw new Error("Inline SVG child classes must be converted to presentation attributes");
+        const paint = new Set(["color","stop-color","stop-opacity","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin","opacity","fill-opacity","stroke-opacity","font-family","font-size","font-weight","font-style","text-anchor","text-decoration"]);
+        const resolveInlineColor = (el: Element): string | undefined => {
+          for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+            const c = (cur as HTMLElement).style?.color || cur.getAttribute("color");
+            if (c && c.trim() && c.trim().toLowerCase() !== "currentcolor") return c.trim();
           }
-          for (const attr of Array.from(clone.attributes)) if (attr.name === "class" || attr.name.startsWith("data-") || attr.name === "aria-label" || attr.name === "role") clone.removeAttribute(attr.name);
-          const source = new XMLSerializer().serializeToString(clone);
-          const native = await this.options.convertInlineSvg(source);
-          const encoded = btoa(Array.from(new TextEncoder().encode(source), b => String.fromCharCode(b)).join(""));
-          const preview = `data:image/svg+xml;base64,${encoded}`;
-          const img = html.createElement("img");
-          for (const attr of Array.from(svg.attributes)) if (["class", "style", "width", "height", "id", "title", "aria-label", "role"].includes(attr.name) || attr.name.startsWith("data-")) img.setAttribute(attr.name, attr.value);
-          if (img.dataset.kind && img.dataset.kind !== "image") throw new Error("Inline SVG must use data-kind=image");
-          img.dataset.kind = "image"; img.src = preview;
-          (request.nativeAssets ??= {})[preview] = native;
-          svg.replaceWith(img);
+          return undefined;
+        };
+        const stripHarmlessAttrs = (el: Element, isRoot: boolean) => {
+          for (const attr of Array.from(el.attributes)) {
+            const n = attr.name.toLowerCase();
+            if (n.startsWith("aria-") || n.startsWith("data-") || n === "role" || n === "focusable" || n === "tabindex" || n === "xmlns:xlink") {
+              el.removeAttribute(attr.name);
+            } else if (isRoot && (n === "class" || n === "title")) {
+              el.removeAttribute(attr.name);
+            }
+          }
+        };
+        const rasterizeSvgToPng = async (svgEl: SVGElement, inheritedColor?: string): Promise<string> => {
+          const raster = svgEl.cloneNode(true) as SVGElement;
+          if (!raster.getAttribute("xmlns")) raster.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+          if (inheritedColor && !raster.hasAttribute("color") && !raster.style.color) raster.setAttribute("color", inheritedColor);
+          const vb = (raster.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/).map(Number);
+          const vbW = vb.length === 4 && vb[2] > 0 ? vb[2] : 64;
+          const vbH = vb.length === 4 && vb[3] > 0 ? vb[3] : 64;
+          const numPx = (v: string | null | undefined): number => {
+            if (!v || /%/.test(v)) return 0;
+            const n = Number.parseFloat(v);
+            return Number.isFinite(n) && n > 0 ? n : 0;
+          };
+          const w = numPx(svgEl.style?.width) || numPx(svgEl.getAttribute("width")) || vbW;
+          const h = numPx(svgEl.style?.height) || numPx(svgEl.getAttribute("height")) || vbH;
+          if (!raster.hasAttribute("viewBox")) raster.setAttribute("viewBox", `0 0 ${w} ${h}`);
+          raster.setAttribute("width", String(w));
+          raster.setAttribute("height", String(h));
+          // Strip outer box layout CSS so the standalone SVG renders cleanly at (0,0,w,h).
+          for (const key of Array.from(raster.style)) {
+            if (!paint.has(key)) raster.style.removeProperty(key);
+          }
+          const xmlSource = new XMLSerializer().serializeToString(raster);
+          const svgB64 = btoa(Array.from(new TextEncoder().encode(xmlSource), b => String.fromCharCode(b)).join(""));
+          const svgUrl = `data:image/svg+xml;base64,${svgB64}`;
+          const imgEl = new Image();
+          await new Promise<void>((resolve, reject) => {
+            imgEl.onload = () => resolve();
+            imgEl.onerror = () => reject(new Error("Failed to rasterize fallback inline SVG"));
+            imgEl.src = svgUrl;
+          });
+          const scale = Math.max(2, Math.min(8, Math.ceil(128 / Math.max(w, h, 1))));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("Canvas 2D context unavailable for inline SVG fallback");
+          ctx.drawImage(imgEl, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL("image/png");
+        };
+
+        for (const svg of Array.from(html.querySelectorAll("svg"))) {
+          const inGenerationContent = !!svg.closest("[data-generation-content]");
+          const isFullCanvasComposeSvg =
+            inGenerationContent &&
+            svg.parentElement?.hasAttribute("data-generation-content") &&
+            (svg.getAttribute("viewBox") ?? "").trim() === "0 0 1280 720" &&
+            svg.getAttribute("width") === "1280" &&
+            svg.getAttribute("height") === "720";
+          const inheritedColor = resolveInlineColor(svg);
+
+          const buildReplacementImg = (src: string) => {
+            const img = html.createElement("img");
+            for (const attr of Array.from(svg.attributes)) {
+              if (["class", "style", "width", "height", "id", "title", "role"].includes(attr.name) || attr.name.startsWith("data-") || attr.name.startsWith("aria-")) {
+                img.setAttribute(attr.name, attr.value);
+              }
+            }
+            if (img.dataset.kind && img.dataset.kind !== "image" && (!inGenerationContent || isFullCanvasComposeSvg)) {
+              throw new Error("Inline SVG must use data-kind=image");
+            }
+            img.dataset.kind = "image";
+            img.src = src;
+            return img;
+          };
+
+          try {
+            if (!this.options.convertInlineSvg) throw new Error("Inline SVG conversion is unavailable");
+            const clone = svg.cloneNode(true) as SVGElement;
+            if (inheritedColor && !clone.hasAttribute("color") && !clone.style.color) {
+              clone.setAttribute("color", inheritedColor);
+            }
+            if (!clone.hasAttribute("viewBox") && inGenerationContent && !isFullCanvasComposeSvg) {
+              const rw = Number.parseFloat(svg.style?.width || svg.getAttribute("width") || "");
+              const rh = Number.parseFloat(svg.style?.height || svg.getAttribute("height") || "");
+              if (Number.isFinite(rw) && rw > 0 && Number.isFinite(rh) && rh > 0) {
+                clone.setAttribute("viewBox", `0 0 ${rw} ${rh}`);
+              }
+            }
+            // CSS layout and design metadata stay on the HTML image wrapper; normalize inline CSS
+            // and nested <svg> subtrees so the SVG artwork is a flat, standalone vector document.
+            normalizeInlineSvgElement(clone, html, { preserveRootStyle: false, preserveRootClass: false });
+            for (const el of [clone, ...Array.from(clone.querySelectorAll<SVGElement>("*"))]) {
+              stripHarmlessAttrs(el, el === clone);
+            }
+            const source = new XMLSerializer().serializeToString(clone);
+            const native = await this.options.convertInlineSvg(source);
+            const encoded = btoa(Array.from(new TextEncoder().encode(source), b => String.fromCharCode(b)).join(""));
+            const preview = `data:image/svg+xml;base64,${encoded}`;
+            const img = buildReplacementImg(preview);
+            (request.nativeAssets ??= {})[preview] = native;
+            svg.replaceWith(img);
+          } catch (svgErr) {
+            if (!inGenerationContent || isFullCanvasComposeSvg) throw svgErr;
+            const pngFallback = await rasterizeSvgToPng(svg, inheritedColor);
+            const img = buildReplacementImg(pngFallback);
+            svg.replaceWith(img);
+          }
         }
         request.html = "<!doctype html>" + html.documentElement.outerHTML;
       }

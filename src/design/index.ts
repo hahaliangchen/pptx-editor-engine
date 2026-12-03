@@ -6,3 +6,5 @@ export { exportDesign as jsonToPptx } from "./export";
 export { syncDesign, materializeDesign, convertDesign } from "./service";
 export type { DesignRequest } from "./service";
 export type { DesignDocument, DesignPage, DesignNode } from "./model";
+export { inspectComponentGroup, extractPageComponents, cleanComponentName } from "./component-skeleton";
+export type { ComponentSlotInfo, ComponentDescriptor, ComponentPrototype } from "./component-skeleton";
