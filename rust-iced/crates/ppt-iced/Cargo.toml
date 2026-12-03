@@ -1,0 +1,17 @@
+[package]
+name = "ppt-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iced.workspace = true
+quickagent-iced-sdk = { path = "../quickagent-iced-sdk" }
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+urlencoding.workspace = true
+roxmltree = "0.20"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+tempfile = "3"

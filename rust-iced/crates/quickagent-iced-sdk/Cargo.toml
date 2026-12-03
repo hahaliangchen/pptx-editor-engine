@@ -1,0 +1,16 @@
+[package]
+name = "quickagent-iced-sdk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iced.workspace = true
+iced_highlighter.workspace = true
+iced_runtime.workspace = true
+png.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+urlencoding.workspace = true
